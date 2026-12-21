@@ -1,8 +1,6 @@
-import 'package:flow_box_popup/flow_popup_animator.dart';
-import 'package:flow_box_popup/flow_popup_overlay.dart';
 import 'package:flutter/material.dart';
 
-import 'flow_measure.dart';
+import 'flow_popup_route.dart';
 
 /// A smart animated popup widget that morphs from a child widget into
 /// a floating overlay with smooth decoration transitions.
@@ -47,23 +45,29 @@ class FlowBoxPopup extends StatefulWidget {
   /// The color of the dimmed background behind the popup overlay.
   final Color barrierColor;
 
+  /// How strongly the box is pulled toward the popup centre while flying:
+  /// the one edge (top, bottom, left or right) facing the centre is pulled
+  /// longer, scaled by how far the box is from that centre. `0` disables it.
+  final double stretch;
+
   FlowBoxPopup({
     super.key,
     required this.child,
     this.boxDecoration,
     this.popupDecoration,
     this.boxPadding = const EdgeInsets.all(8.0),
-    this.duration = const Duration(milliseconds: 350),
+    this.duration = const Duration(milliseconds: 650),
     required this.popupBuilder,
-    Color? barrierColor
+    Color? barrierColor,
+    this.stretch = 0.4,
   }) : barrierColor = barrierColor ?? Colors.black.withValues(alpha: 0.6);
 
   @override
   State<FlowBoxPopup> createState() => _FlowBoxPopupState();
 }
 
-/// Manages popup lifecycle: measuring content size off-screen,
-/// using [Navigator.push] to show the popup route, and driving morph animation.
+/// Manages popup lifecycle: pushes a [FlowPopupRoute] that morphs the box into
+/// the popup, and hides the box for exactly as long as that route is visible.
 class _FlowBoxPopupState extends State<FlowBoxPopup> {
   /// Global key used to locate the child widget's render box.
   final GlobalKey _childKey = GlobalKey();
@@ -77,10 +81,8 @@ class _FlowBoxPopupState extends State<FlowBoxPopup> {
   /// Whether the child is hidden during popup display.
   bool _isChildHidden = false;
 
-  @override
-  void initState() {
-    super.initState();
-  }
+  /// The popup route currently shown from this box, if any.
+  FlowPopupRoute<void>? _route;
 
   @override
   void didUpdateWidget(covariant FlowBoxPopup oldWidget) {
@@ -94,6 +96,8 @@ class _FlowBoxPopupState extends State<FlowBoxPopup> {
 
   @override
   void dispose() {
+    _route?.animation?.removeStatusListener(_handleRouteStatus);
+    _route = null;
     super.dispose();
   }
 
@@ -116,73 +120,66 @@ class _FlowBoxPopupState extends State<FlowBoxPopup> {
         );
   }
 
-  /// Measures popup content and pushes a [PageRoute] to display the popup.
-  Future<void> _showPopup() async {
-    if (_isChildHidden) return;
+  /// Pushes the morph route. The box is hidden in the same frame the route
+  /// first paints (no delay) and shown again in the frame its reverse
+  /// animation is dismissed, so exactly one of the two is ever visible.
+  void _showPopup() {
+    final RenderObject? box = _childKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return;
 
-    final screenSize = MediaQuery.of(context).size;
-    final maxWidth = screenSize.width * 0.8;
-    final maxHeight = screenSize.height * 0.6;
-
-    final childBox = _childKey.currentContext!.findRenderObject() as RenderBox;
-    final childPos = childBox.localToGlobal(Offset.zero);
-    final childSize = childBox.size;
-
-    final contentSize = await measurePopupContent(
-      context: context,
-      builder: widget.popupBuilder,
-      maxWidth: maxWidth,
-    );
-
-    final double popupHeight = (contentSize.height).clamp(0, maxHeight);
-    final popupWidth = maxWidth;
-
-    final targetPos = Offset(
-      (screenSize.width - popupWidth) / 2,
-      (screenSize.height - popupHeight) / 2,
-    );
-    if (mounted) {
-      final CapturedThemes themes = InheritedTheme.capture(
-          from: context,
-          to: Navigator.of(context).context
-      );
-      final route = PageRouteBuilder(
-        opaque: false,
-        barrierColor: Colors.transparent,
-        barrierLabel: "Dismiss",
-        transitionDuration: widget.duration,
-        reverseTransitionDuration: widget.duration,
-        pageBuilder: (context, animation, secondaryAnimation) {
-          final animator = FlowPopupAnimator(parent: animation);
-          return themes.wrap(FlowPopupOverlay(
-            animation: animator,
-            startPosition: childPos,
-            targetPosition: targetPos,
-            startSize: childSize,
-            targetSize: Size(popupWidth, popupHeight),
-            childDecoration: _childDecoration,
-            popDecoration: _popDecoration,
-            childPadding: widget.boxPadding,
-            popBuilder: widget.popupBuilder,
-            barrierColor: widget.barrierColor,
-            triggerChild: widget.child,
-            onClose: () => Navigator.of(context).pop(),
-          ));
-        },
-      );
-
-      Navigator.of(context).push(route);
-      Future.delayed(const Duration(milliseconds: 30), () {
-        if (mounted) setState(() => _isChildHidden = true);
-      });
-
-      // Wait for the close animation to fully finish before showing the original child
-      route.animation!.addStatusListener((status) {
-        if (status == AnimationStatus.dismissed) {
-          if (mounted) setState(() => _isChildHidden = false);
-        }
-      });
+    // Tapped again while the previous popup is still flying back (or
+    // bouncing on the box): take over its spring state so the new popup
+    // springs open from exactly where the old one is, without a jump.
+    double initialValue = 0;
+    double initialVelocity = 0;
+    final previous = _route;
+    if (previous != null) {
+      if (!previous.isClosing) return;
+      final state = previous.handOff();
+      initialValue = state.value;
+      initialVelocity = state.velocity;
+      previous.animation?.removeStatusListener(_handleRouteStatus);
+      _route = null;
     }
+
+    final navigator = Navigator.of(context);
+    final route = FlowPopupRoute<void>(
+      sourceKey: _childKey,
+      sourceSize: box.size,
+      sourceChild: widget.child,
+      boxDecoration: _childDecoration,
+      popupDecoration: _popDecoration,
+      boxPadding: widget.boxPadding,
+      popupBuilder: widget.popupBuilder,
+      duration: widget.duration,
+      stretch: widget.stretch,
+      barrierColor: widget.barrierColor,
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      initialValue: initialValue,
+      initialVelocity: initialVelocity,
+      capturedThemes: InheritedTheme.capture(
+        from: context,
+        to: navigator.context,
+      ),
+    );
+    _route = route;
+    navigator.push(route);
+    route.animation!.addStatusListener(_handleRouteStatus);
+    // Safety net for routes removed without a reverse animation.
+    route.completed.whenComplete(() => _releaseRoute(route));
+    setState(() => _isChildHidden = true);
+  }
+
+  void _handleRouteStatus(AnimationStatus status) {
+    final route = _route;
+    if (status.isDismissed && route != null) _releaseRoute(route);
+  }
+
+  void _releaseRoute(FlowPopupRoute<void> route) {
+    if (!identical(route, _route)) return;
+    route.animation?.removeStatusListener(_handleRouteStatus);
+    _route = null;
+    if (mounted) setState(() => _isChildHidden = false);
   }
 
   @override
@@ -204,6 +201,9 @@ class _FlowBoxPopupState extends State<FlowBoxPopup> {
 
     return GestureDetector(
       key: _childKey,
+      // Opaque so the box still takes taps while hidden behind a closing
+      // popup (to reopen it mid-bounce).
+      behavior: HitTestBehavior.opaque,
       onTap: _showPopup,
       child: Visibility(
         visible: !_isChildHidden,

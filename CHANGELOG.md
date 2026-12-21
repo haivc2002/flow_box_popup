@@ -28,3 +28,31 @@
 ## 1.0.4
 - Optimize memory release
 - Resolving the overlay theme source issue
+
+## 2.0.0
+
+- Rewritten open/close transition.
+
+### Breaking changes
+- Removed `FlowPopupOverlay` (`flow_popup_overlay.dart`).
+- Removed `measurePopupContent` (`flow_measure.dart`).
+
+### Added
+- `stretch` parameter (default `0.4`, `0` to disable): stretch effect on the edge facing the popup during the transition, scaled by the distance from the screen centre.
+- `FlowSpringCurve`.
+
+### Changed
+- Spring-based motion with a light bounce for opening and closing, using `FlowSpringCurve`; also the new default curve of `FlowPopupAnimator`, which is no longer used by `FlowBoxPopup`.
+- Improved responsiveness of the transition to user interaction.
+- Transition starts on the first frame after the tap, without a measuring pass or fixed delay.
+- Popup content is laid out at its final size during the transition.
+- Closing animation returns to the current position of the source widget.
+- Barrier fades in sync with the transition.
+- Popup shrinks to fit above the keyboard instead of being cropped.
+- Localized barrier label.
+- Improved rendering performance during the transition.
+
+### Fixed
+- Popup content state reset halfway through the animation.
+- Double tap opening two popups.
+- Possible crash when the keyboard pushes the popup near the top of the screen.
