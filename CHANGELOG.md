@@ -40,6 +40,7 @@
 ### Added
 - `stretch` parameter (default `0.4`, `0` to disable): stretch effect on the edge facing the popup during the transition, scaled by the distance from the screen centre.
 - `FlowSpringCurve`.
+- Drag to dismiss: dragging the popup toward its box shrinks it back along with the finger; releasing past halfway closes it, otherwise it returns to the centre. Dragging in other directions is resisted (rubber band).
 
 ### Changed
 - Spring-based motion with a light bounce for opening and closing, using `FlowSpringCurve`; also the new default curve of `FlowPopupAnimator`, which is no longer used by `FlowBoxPopup`.

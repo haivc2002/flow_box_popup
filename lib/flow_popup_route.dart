@@ -3,9 +3,11 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 
 /// Popup route that morphs a source box into a centred popup card
 /// (a container transform), and back into the source box when popped.
@@ -34,6 +36,7 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
     String? barrierLabel,
     this.initialValue = 0,
     this.initialVelocity = 0,
+    this.initialOffset = Offset.zero,
     super.settings,
   })  : _barrierColor = barrierColor,
         _barrierLabel = barrierLabel;
@@ -42,6 +45,9 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
   /// was still flying back (see [handOff]).
   final double initialValue;
   final double initialVelocity;
+
+  /// Drag offset the previous popup still had; springs back to zero.
+  final Offset initialOffset;
 
   final ValueNotifier<bool> _handedOff = ValueNotifier<bool>(false);
 
@@ -52,13 +58,73 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
   /// position and velocity, so a new route can carry on from exactly there.
   /// The route itself keeps running its reverse transition invisibly and is
   /// removed by the navigator as usual.
-  ({double value, double velocity}) handOff() {
+  ({double value, double velocity, Offset offset}) handOff() {
     final AnimationController morph = _morph!;
-    final ({double value, double velocity}) state =
-        (value: morph.value, velocity: morph.velocity);
+    final ({double value, double velocity, Offset offset}) state = (
+      value: morph.value,
+      velocity: morph.velocity,
+      offset: _dragOffset.value,
+    );
     morph.stop();
+    _offsetSpring?.stop();
     _handedOff.value = true;
     return state;
+  }
+
+  // ---- Dragging the open popup ------------------------------------------
+
+  /// Rubber-band offset of the card while (and shortly after) it is dragged
+  /// in a direction other than back toward the source.
+  final ValueNotifier<Offset> _dragOffset = ValueNotifier<Offset>(Offset.zero);
+
+  /// Springs [_dragOffset] from [_offsetFrom] (value 1) back to zero (0).
+  AnimationController? _offsetSpring;
+  Offset _offsetFrom = Offset.zero;
+
+  bool _canDrag() =>
+      !_handedOff.value && (animation?.status.isForwardOrCompleted ?? false);
+
+  void _dragStart() {
+    _morph!.stop();
+    _offsetSpring!.stop();
+  }
+
+  void _dragUpdate(double value, Offset offset) {
+    _morph!.value = value;
+    _dragOffset.value = offset;
+  }
+
+  /// Released: past halfway back to the source (value ≤ 0.5) the popup
+  /// closes, otherwise it springs back to the centre. Either way the morph
+  /// spring starts with the finger's velocity.
+  void _dragEnd(double value, double velocity) {
+    _releaseOffset();
+    if (value <= 0.5 && isCurrent) {
+      _morph!.animateBackWith(_spring(value, 0, velocity));
+      navigator!.pop();
+    } else {
+      _morph!.animateWith(_spring(value, 1, velocity));
+    }
+  }
+
+  void _releaseOffset() {
+    _offsetFrom = _dragOffset.value;
+    if (_offsetFrom == Offset.zero) return;
+    final double omega = _omega;
+    _offsetSpring!.value = 1;
+    _offsetSpring!.animateWith(
+      SpringSimulation(
+        SpringDescription.withDampingRatio(
+          mass: 1,
+          stiffness: omega * omega,
+          ratio: 0.9,
+        ),
+        1,
+        0,
+        0,
+        tolerance: const Tolerance(distance: 0.001, velocity: 0.01),
+      ),
+    );
   }
 
   /// Key of the render box the popup flies out of and back into.
@@ -135,6 +201,20 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
       vsync: navigator!,
     );
     animation!.addStatusListener(_handleRouteStatus);
+    _offsetSpring = AnimationController.unbounded(vsync: navigator!)
+      ..addListener(() {
+        _dragOffset.value = _offsetFrom * _offsetSpring!.value;
+      })
+      ..addStatusListener((AnimationStatus status) {
+        // Land exactly on the centre once the spring settles.
+        if (!_offsetSpring!.isAnimating && _offsetSpring!.value.abs() < 0.01) {
+          _dragOffset.value = Offset.zero;
+        }
+      });
+    if (initialOffset != Offset.zero) {
+      _dragOffset.value = initialOffset;
+      _releaseOffset();
+    }
   }
 
   @override
@@ -174,6 +254,11 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
       _FlowMorph(
         animation: _morph!,
         hidden: _handedOff,
+        dragOffset: _dragOffset,
+        canDrag: _canDrag,
+        onDragStart: _dragStart,
+        onDragUpdate: _dragUpdate,
+        onDragEnd: _dragEnd,
         sourceKey: sourceKey,
         sourceSize: sourceSize,
         boxDecoration: boxDecoration,
@@ -206,6 +291,8 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
   void dispose() {
     animation?.removeStatusListener(_handleRouteStatus);
     _morph?.dispose();
+    _offsetSpring?.dispose();
+    _dragOffset.dispose();
     _handedOff.dispose();
     super.dispose();
   }
@@ -215,6 +302,11 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
   const _FlowMorph({
     required this.animation,
     required this.hidden,
+    required this.dragOffset,
+    required this.canDrag,
+    required this.onDragStart,
+    required this.onDragUpdate,
+    required this.onDragEnd,
     required this.sourceKey,
     required this.sourceSize,
     required this.boxDecoration,
@@ -231,6 +323,11 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
 
   /// True once this popup has handed its motion over to a reopened one.
   final ValueListenable<bool> hidden;
+  final ValueListenable<Offset> dragOffset;
+  final bool Function() canDrag;
+  final VoidCallback onDragStart;
+  final void Function(double value, Offset offset) onDragUpdate;
+  final void Function(double value, double velocity) onDragEnd;
   final GlobalKey sourceKey;
   final Size sourceSize;
   final BoxDecoration boxDecoration;
@@ -246,6 +343,11 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
     return _RenderFlowMorph(
       animation: animation,
       hidden: hidden,
+      dragOffset: dragOffset,
+      canDrag: canDrag,
+      onDragStart: onDragStart,
+      onDragUpdate: onDragUpdate,
+      onDragEnd: onDragEnd,
       sourceKey: sourceKey,
       sourceSize: sourceSize,
       boxDecoration: boxDecoration,
@@ -263,6 +365,11 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
     renderObject
       ..animation = animation
       ..hidden = hidden
+      ..dragOffset = dragOffset
+      ..canDrag = canDrag
+      ..onDragStart = onDragStart
+      ..onDragUpdate = onDragUpdate
+      ..onDragEnd = onDragEnd
       ..sourceKey = sourceKey
       ..boxDecoration = boxDecoration
       ..popupDecoration = popupDecoration
@@ -290,6 +397,11 @@ class _RenderFlowMorph extends RenderBox
   _RenderFlowMorph({
     required AnimationController animation,
     required ValueListenable<bool> hidden,
+    required ValueListenable<Offset> dragOffset,
+    required this.canDrag,
+    required this.onDragStart,
+    required this.onDragUpdate,
+    required this.onDragEnd,
     required GlobalKey sourceKey,
     required Size sourceSize,
     required BoxDecoration boxDecoration,
@@ -301,6 +413,7 @@ class _RenderFlowMorph extends RenderBox
     required TextDirection textDirection,
   })  : _animation = animation,
         _hidden = hidden,
+        _dragOffset = dragOffset,
         _sourceKey = sourceKey,
         _sourceSize = sourceSize,
         _boxDecoration = boxDecoration,
@@ -317,6 +430,20 @@ class _RenderFlowMorph extends RenderBox
   static const double _verticalReserve = 140;
   static const double _keyboardGap = 20;
   static const double _minTop = 100;
+
+  bool Function() canDrag;
+  VoidCallback onDragStart;
+  void Function(double value, Offset offset) onDragUpdate;
+  void Function(double value, double velocity) onDragEnd;
+
+  ValueListenable<Offset> _dragOffset;
+  set dragOffset(ValueListenable<Offset> value) {
+    if (value == _dragOffset) return;
+    if (attached) _unlisten();
+    _dragOffset = value;
+    if (attached) _listen();
+    markNeedsPaint();
+  }
 
   ValueListenable<bool> _hidden;
   set hidden(ValueListenable<bool> value) {
@@ -431,12 +558,14 @@ class _RenderFlowMorph extends RenderBox
     _animation.addListener(markNeedsPaint);
     _animation.addStatusListener(_handleStatus);
     _hidden.addListener(markNeedsPaint);
+    _dragOffset.addListener(markNeedsPaint);
   }
 
   void _unlisten() {
     _animation.removeListener(markNeedsPaint);
     _animation.removeStatusListener(_handleStatus);
     _hidden.removeListener(markNeedsPaint);
+    _dragOffset.removeListener(markNeedsPaint);
   }
 
   void _handleStatus(AnimationStatus status) {
@@ -479,6 +608,7 @@ class _RenderFlowMorph extends RenderBox
 
   @override
   void dispose() {
+    _pan.dispose();
     _decorationPainter?.dispose();
     _decorationPainter = null;
     _releaseWarpImage();
@@ -600,7 +730,8 @@ class _RenderFlowMorph extends RenderBox
     // Rect follows the (possibly overshooting) spring; decoration and fades
     // use the clamped value.
     final Rect sourceRect = _sourceRect();
-    final Rect rect = Rect.lerp(sourceRect, _targetRect, t)!;
+    final Rect rect =
+        Rect.lerp(sourceRect, _targetRect, t)!.shift(_dragOffset.value);
     final BoxDecoration decoration =
         BoxDecoration.lerp(_boxDecoration, _popupDecoration, tc)!;
 
@@ -709,7 +840,6 @@ class _RenderFlowMorph extends RenderBox
   /// side. The growth is capped so the card never leaves the screen.
   _Warp? _computeWarp(Rect sourceRect, Rect rect, double t) {
     if (_stretch <= 0 || rect.width <= 0 || rect.height <= 0) return null;
-    if (!_animation.isAnimating) return null;
     final double p = t.clamp(0.0, 1.0);
     final double envelope = 6.75 * p * (1 - p) * (1 - p);
     if (envelope < 0.002) return null;
@@ -879,6 +1009,159 @@ class _RenderFlowMorph extends RenderBox
 
   bool _cardContains(Offset position) =>
       _cardRRect?.contains(position) ?? _cardPath?.contains(position) ?? false;
+
+  // ---- Drag ---------------------------------------------------------------
+
+  late final PanGestureRecognizer _pan = PanGestureRecognizer(debugOwner: this)
+    ..onStart = _handleDragStart
+    ..onUpdate = _handleDragUpdate
+    ..onEnd = _handleDragEnd
+    ..onCancel = _handleDragCancel;
+
+  bool _dragging = false;
+
+  /// Whether releasing now would close the popup (past halfway back to the
+  /// source); crossing it either way gives a haptic tick.
+  bool _pastThreshold = false;
+
+  /// Card movement per pixel of finger movement toward the source. Below 1
+  /// so the card feels heavy, yet looser than the other directions.
+  static const double _towardSourceGain = 0.8;
+
+  /// Rubber band for the card's movement that does not bring it back to the
+  /// source. Its stiffness depends on the drag's angle to the source
+  /// direction: looser the closer the finger heads toward the source,
+  /// stiffest straight away from it (in between it blends by angle, see
+  /// [_rubberBandFocus]).
+  ///
+  /// Gain: card pixels per finger pixel at the start of the drag (lower =
+  /// heavier). Limit: the farthest the card can go, as a fraction of the
+  /// screen's short side (lower = hits the wall sooner).
+  static const double _rubberBandGainToward = 0.3;
+  static const double _rubberBandLimitToward = 0.22;
+  static const double _rubberBandGainAway = 0.025;
+  static const double _rubberBandLimitAway = 0.05;
+
+  /// How narrowly the looser "toward" feel is focused around the source
+  /// direction: 1 blends linearly by angle; higher values keep every
+  /// direction except near-toward as stiff as "away".
+  static const double _rubberBandFocus = 4;
+
+  /// Progress back toward the source (1 − value) when the drag started.
+  double _dragStartProgress = 0;
+
+  /// Finger movement since the drag started.
+  Offset _dragDelta = Offset.zero;
+
+  @override
+  void handleEvent(PointerEvent event, covariant BoxHitTestEntry entry) {
+    if (event is PointerDownEvent && canDrag()) _pan.addPointer(event);
+  }
+
+  void _handleDragStart(DragStartDetails details) {
+    if (!canDrag()) return;
+    _dragging = true;
+    _dragStartProgress = 1 - _animation.value.clamp(0.0, 1.0);
+    _dragDelta = Offset.zero;
+    _pastThreshold = _dragStartProgress >= 0.5;
+    onDragStart();
+  }
+
+  /// Unit vector and distance from the popup centre to the source centre.
+  ({Offset direction, double distance}) _toSource() {
+    final Offset toSource = _sourceRect().center - _targetRect.center;
+    final double distance = toSource.distance;
+    return (
+      direction: distance < 1 ? Offset.zero : toSource / distance,
+      distance: distance,
+    );
+  }
+
+  /// Splits the finger movement into the part that drives the morph back
+  /// toward the source (1:1 with the finger, since the card centre moves
+  /// linearly with the morph value) and the rest, which becomes a rubber-band
+  /// offset that resists more the farther it goes.
+  ({double value, Offset offset}) _dragState() {
+    final ({Offset direction, double distance}) toSource = _toSource();
+    double progress = _dragStartProgress;
+    Offset rest = _dragDelta;
+    if (toSource.distance >= 1) {
+      final double along = _dragDelta.dx * toSource.direction.dx +
+          _dragDelta.dy * toSource.direction.dy;
+      progress = (_dragStartProgress +
+              along * _towardSourceGain / toSource.distance)
+          .clamp(0.0, 1.0);
+      // Finger movement used up by the morph; whatever is left (sideways,
+      // away from the source, or past the source) goes to the rubber band.
+      rest = _dragDelta -
+          toSource.direction *
+              ((progress - _dragStartProgress) *
+                  toSource.distance /
+                  _towardSourceGain);
+    }
+    return (
+      value: 1 - progress,
+      offset: _rubberBand(rest, _towardness(toSource.direction)),
+    );
+  }
+
+  /// How much the finger is heading toward the source: 1 straight toward it,
+  /// 0 straight away (sideways is 0.5 raised to [_rubberBandFocus]).
+  double _towardness(Offset toSourceDirection) {
+    final double distance = _dragDelta.distance;
+    if (distance == 0 || toSourceDirection == Offset.zero) return 0.5;
+    final double cos = ((_dragDelta.dx * toSourceDirection.dx +
+                _dragDelta.dy * toSourceDirection.dy) /
+            distance)
+        .clamp(-1.0, 1.0);
+    return math.pow(1 - math.acos(cos) / math.pi, _rubberBandFocus).toDouble();
+  }
+
+  /// iOS-style rubber band: heavy from the start and resisting more and more
+  /// up to a limit, both set by [towardness] (see [_rubberBandGainToward]).
+  Offset _rubberBand(Offset raw, double towardness) {
+    final double distance = raw.distance;
+    if (distance == 0) return Offset.zero;
+    final double gain =
+        ui.lerpDouble(_rubberBandGainAway, _rubberBandGainToward, towardness)!;
+    final double limit = size.shortestSide *
+        ui.lerpDouble(_rubberBandLimitAway, _rubberBandLimitToward, towardness)!;
+    final double damped = (1 - 1 / (distance * gain / limit + 1)) * limit;
+    return raw * (damped / distance);
+  }
+
+  void _handleDragUpdate(DragUpdateDetails details) {
+    if (!_dragging) return;
+    _dragDelta += details.delta;
+    final ({double value, Offset offset}) state = _dragState();
+    final bool past = state.value <= 0.5;
+    if (past != _pastThreshold) {
+      _pastThreshold = past;
+      // Firmer tick when release would close, lighter one when backing off.
+      past ? HapticFeedback.mediumImpact() : HapticFeedback.lightImpact();
+    }
+    onDragUpdate(state.value, state.offset);
+  }
+
+  void _handleDragEnd(DragEndDetails details) {
+    if (!_dragging) return;
+    _dragging = false;
+    final ({Offset direction, double distance}) toSource = _toSource();
+    final Offset v = details.velocity.pixelsPerSecond;
+    // Morph value falls as the finger moves toward the source.
+    final double velocity = toSource.distance < 1
+        ? 0
+        : -(v.dx * toSource.direction.dx + v.dy * toSource.direction.dy) *
+            _towardSourceGain /
+            toSource.distance;
+    onDragEnd(_dragState().value, velocity);
+  }
+
+  void _handleDragCancel() {
+    if (!_dragging) return;
+    _dragging = false;
+    onDragEnd(_dragState().value, 0);
+  }
 
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {

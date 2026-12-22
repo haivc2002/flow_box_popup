@@ -21,6 +21,7 @@ It provides fluid, iOS-like spring transitions, flexible decoration customizatio
 ✅ Starts instantly on tap: no measuring delay, no flicker between the box and the popup.  
 ✅ Popup content keeps its real size during the transition (revealed, never squeezed).  
 ✅ Closing flies back to the box's current position, even after scrolling.  
+✅ Drag to dismiss: drag the popup back toward its box to close it; other directions are resisted (rubber band).  
 ✅ Interruptible: close while opening, or tap the box again while it is flying back to reopen it.  
 ✅ Fully customizable appearance using standard `BoxDecoration`.  
 ✅ Automatically sizes the popup to its content and centers it on screen.  

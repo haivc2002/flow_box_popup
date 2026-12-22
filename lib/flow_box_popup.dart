@@ -132,12 +132,14 @@ class _FlowBoxPopupState extends State<FlowBoxPopup> {
     // springs open from exactly where the old one is, without a jump.
     double initialValue = 0;
     double initialVelocity = 0;
+    Offset initialOffset = Offset.zero;
     final previous = _route;
     if (previous != null) {
       if (!previous.isClosing) return;
       final state = previous.handOff();
       initialValue = state.value;
       initialVelocity = state.velocity;
+      initialOffset = state.offset;
       previous.animation?.removeStatusListener(_handleRouteStatus);
       _route = null;
     }
@@ -157,6 +159,7 @@ class _FlowBoxPopupState extends State<FlowBoxPopup> {
       barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
       initialValue: initialValue,
       initialVelocity: initialVelocity,
+      initialOffset: initialOffset,
       capturedThemes: InheritedTheme.capture(
         from: context,
         to: navigator.context,
