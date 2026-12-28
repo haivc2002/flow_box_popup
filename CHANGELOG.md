@@ -57,3 +57,21 @@
 - Popup content state reset halfway through the animation.
 - Double tap opening two popups.
 - Possible crash when the keyboard pushes the popup near the top of the screen.
+
+## 3.0.0
+
+### Breaking changes
+- Removed `FlowPopupAnimator` and `FlowSpringCurve` (`flow_popup_animator.dart`), which `FlowBoxPopup` no longer uses.
+
+### Added
+- `FlowBoxPopup.menu()` and `FlowMenuItem`: list of actions that grows out of its box, each with its own `onTap`.
+- `FlowBoxPopup.dropdown()` and `FlowDropDownItem`: picks one value of any type. Starts on the first item, remembers the picked one, and opens with it highlighted and lying on the box. Builds only the visible items. By default the box shows the current label.
+- Both stay on screen, scroll when long, support disabled items, and have a default card style that follows the light or dark theme.
+
+### Changed
+- `FlowBoxPopup` takes an optional type argument, used by `dropdown()` and inferred from its items. Existing code needs no change.
+- Closing animation shows the updated `child` when it changes while the popup is open.
+- Dragging the popup on past its box shrinks it further, with resistance; releasing springs it back to the box.
+
+### Fixed
+- Flicking the open popup and releasing no longer throws it past its size before it springs back.

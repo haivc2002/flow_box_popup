@@ -7,12 +7,18 @@ It provides fluid, iOS-like spring transitions, flexible decoration customizatio
 
 ## Demo
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/haivc2002/flow_box_popup/main/demo/demo.gif"
-       width="300"
-       style="border-radius:12px;" />
-  <br><b>Auto-loop demo animation</b>
-</p>
+<table align="center">
+  <tr>
+    <td align="center">
+      <img src="https://raw.githubusercontent.com/haivc2002/flow_box_popup/main/demo/demo.gif" width="300" />
+      <br><b>Popup</b>
+    </td>
+    <td align="center">
+      <img src="https://raw.githubusercontent.com/haivc2002/flow_box_popup/main/demo/demo2.gif" width="300" />
+      <br><b>Menu and dropdown</b>
+    </td>
+  </tr>
+</table>
 
 ## 🚀 Features
 
@@ -21,8 +27,10 @@ It provides fluid, iOS-like spring transitions, flexible decoration customizatio
 ✅ Starts instantly on tap: no measuring delay, no flicker between the box and the popup.  
 ✅ Popup content keeps its real size during the transition (revealed, never squeezed).  
 ✅ Closing flies back to the box's current position, even after scrolling.  
-✅ Drag to dismiss: drag the popup back toward its box to close it; other directions are resisted (rubber band).  
+✅ Drag to dismiss: drag the popup back toward its box to close it, and past the box to squeeze it smaller; other directions are resisted (rubber band).  
 ✅ Interruptible: close while opening, or tap the box again while it is flying back to reopen it.  
+✅ `FlowBoxPopup.menu()`: a list of actions that grows out of its box.  
+✅ `FlowBoxPopup.dropdown()`: picks one value of any type, with the current item opening right on the box.  
 ✅ Fully customizable appearance using standard `BoxDecoration`.  
 ✅ Automatically sizes the popup to its content and centers it on screen.  
 ✅ Supports closing via back button, tapping the barrier, or `Navigator.pop(context)`.  
@@ -45,7 +53,7 @@ The main widget that manages the popup display and animation.
 | `boxDecoration` | `BoxDecoration?` | Custom style for the child widget in its resting state. |
 | `popupDecoration` | `BoxDecoration?` | Custom style for the popup window in its expanded state. |
 | `boxPadding` | `EdgeInsetsGeometry` | Inner padding for the child widget content (Default: `EdgeInsets.all(8.0)`). |
-| `duration` | `Duration` | How long the spring takes to settle, opening or closing (Default: `350ms`). |
+| `duration` | `Duration` | How long the spring takes to settle, opening or closing (Default: `650ms`). |
 | `barrierColor` | `Color?` | The color of the dimmed background behind the popup (Default: black at 60% opacity). |
 | `stretch` | `double` | Strength of the stretch effect while flying (Default: `0.4`). `0` disables it. |
 
@@ -53,15 +61,52 @@ The main widget that manages the popup display and animation.
 
 The popup is `80%` of the screen width. Its height follows its content, up to `60%` of the screen height; taller content is constrained to that height and should be scrollable (e.g. `SingleChildScrollView`, or `ListView` with `shrinkWrap: true`).
 
-### `FlowSpringCurve`
+### `FlowBoxPopup.menu()`
 
-The spring curve used by the transition, exposed as a regular `Curve` for use in other animations:
+A list of actions that grows out of its box. It opens downward, or upward when there is no room below, and scrolls when it is too long.
 
 ```dart
-import 'package:flow_box_popup/flow_popup_animator.dart';
-
-controller.animateTo(1, curve: const FlowSpringCurve(dampingRatio: 0.72));
+FlowBoxPopup.menu(
+  items: [
+    FlowMenuItem(label: 'Edit', trailing: const Icon(Icons.edit_outlined), onTap: edit),
+    FlowMenuItem(label: 'Delete', trailing: const Icon(Icons.delete_outline), onTap: delete),
+  ],
+  child: const Icon(Icons.more_horiz),
+)
 ```
+
+| Name | Type | Description |
+|------|------|-------------|
+| `child` | `Widget` | **Required.** The box that opens the menu. |
+| `items` | `List<FlowMenuItem>` | **Required.** Actions: `label`, and optional `onTap`, `leading`, `trailing`, `enabled`. |
+| `menuWidth` | `double?` | Fixed menu width. By default the menu fits its content (`160` to `320`, or the box width if wider). |
+
+### `FlowBoxPopup.dropdown()`
+
+Picks one value from a list. The dropdown starts on the first item and remembers the picked one: the list opens with it lying on the box, in a highlighted frame, and the other items above and below it. It shifts to stay on screen and scrolls when it is too long. Only the visible items are built, so long lists open quickly; labels are kept on one line. Values can be of any type, such as a model.
+
+```dart
+FlowBoxPopup<User>.dropdown(
+  onSelect: (user) => print(user.id),
+  items: [
+    for (final user in users)
+      FlowDropDownItem(value: user, label: user.name),
+  ],
+)
+```
+
+| Name | Type | Description |
+|------|------|-------------|
+| `items` | `List<FlowDropDownItem<T>>` | **Required.** Values: `value`, `label`, and optional `enabled`. The dropdown does not open while the list is empty. |
+| `onSelect` | `ValueChanged<T>` | **Required.** Called with the picked value. |
+| `child` | `Widget?` | Content of the box. By default, the current label and an arrow. |
+| `menuWidth` | `double?` | Fixed list width. By default the list fits its longest label (up to `320`), or the box if wider. |
+
+### Menu and dropdown style
+
+Without a `popupDecoration`, both open as a card with a radius of `18` and a shadow: white in light themes, `#2A2A33` in dark ones. With a custom one, the text turns light or dark to suit its color.
+
+`boxDecoration`, `boxPadding` (Default: `16` horizontal, `12` vertical), `duration` (Default: `500ms`), `barrierColor` (Default: transparent) and `stretch` work as in `FlowBoxPopup`. Drag to dismiss is not available on them.
 
 ---
 
@@ -115,8 +160,13 @@ FlowBoxPopup(
 
 ---
 
+## ⬆️ Migrating from 2.x
+
+- Removed `FlowPopupAnimator` and `FlowSpringCurve` (`flow_popup_animator.dart`). If you used them, replace them with your own `CurvedAnimation` and `Curve`.
+- No other changes are needed for `FlowBoxPopup`.
+
 ## ⬆️ Migrating from 1.x
 
 - Removed `FlowPopupOverlay` (`flow_popup_overlay.dart`) and `measurePopupContent` (`flow_measure.dart`).
-- `FlowPopupAnimator` defaults to `FlowSpringCurve`.
+- Everything listed under 2.x above.
 - No other changes to the `FlowBoxPopup` API. Details in the [CHANGELOG](CHANGELOG.md).

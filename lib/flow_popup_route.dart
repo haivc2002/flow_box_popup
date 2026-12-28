@@ -9,6 +9,14 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import 'flow_menu.dart' show FlowMenuAnchor, FlowMenuScope;
+
+/// Rubber-band pull on a dragged card, on top of where the morph puts it:
+/// how far it is moved, and how much smaller it is drawn (0 = not at all).
+typedef FlowDragPull = ({Offset offset, double shrink});
+
+const FlowDragPull _noPull = (offset: Offset.zero, shrink: 0);
+
 /// Popup route that morphs a source box into a centred popup card
 /// (a container transform), and back into the source box when popped.
 ///
@@ -23,8 +31,8 @@ import 'package:flutter/services.dart';
 class FlowPopupRoute<T> extends PopupRoute<T> {
   FlowPopupRoute({
     required this.sourceKey,
-    required this.sourceSize,
-    required this.sourceChild,
+    required Size sourceSize,
+    required Widget sourceChild,
     required this.boxDecoration,
     required this.popupDecoration,
     required this.boxPadding,
@@ -36,9 +44,12 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
     String? barrierLabel,
     this.initialValue = 0,
     this.initialVelocity = 0,
-    this.initialOffset = Offset.zero,
+    this.initialPull = _noPull,
+    this.isMenu = false,
+    this.menuWidth,
     super.settings,
-  })  : _barrierColor = barrierColor,
+  })  : _source = ValueNotifier((child: sourceChild, size: sourceSize)),
+        _barrierColor = barrierColor,
         _barrierLabel = barrierLabel;
 
   /// Spring state to start from, for a popup reopened while the previous one
@@ -46,8 +57,18 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
   final double initialValue;
   final double initialVelocity;
 
-  /// Drag offset the previous popup still had; springs back to zero.
-  final Offset initialOffset;
+  /// Drag pull the previous popup still had; springs back to none.
+  final FlowDragPull initialPull;
+
+  /// Whether the card opens as a menu anchored to the source instead of a
+  /// dialog in the middle of the screen.
+  final bool isMenu;
+
+  /// Fixed width of the menu; hugs its content when null.
+  final double? menuWidth;
+
+  /// Tells which row of a dropdown sits on the source.
+  final FlowMenuAnchor _menuAnchor = FlowMenuAnchor();
 
   final ValueNotifier<bool> _handedOff = ValueNotifier<bool>(false);
 
@@ -58,61 +79,82 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
   /// position and velocity, so a new route can carry on from exactly there.
   /// The route itself keeps running its reverse transition invisibly and is
   /// removed by the navigator as usual.
-  ({double value, double velocity, Offset offset}) handOff() {
+  ({double value, double velocity, FlowDragPull pull}) handOff() {
     final AnimationController morph = _morph!;
-    final ({double value, double velocity, Offset offset}) state = (
+    final ({double value, double velocity, FlowDragPull pull}) state = (
       value: morph.value,
       velocity: morph.velocity,
-      offset: _dragOffset.value,
+      pull: _dragPull.value,
     );
     morph.stop();
-    _offsetSpring?.stop();
+    _pullSpring?.stop();
     _handedOff.value = true;
     return state;
   }
 
   // ---- Dragging the open popup ------------------------------------------
 
-  /// Rubber-band offset of the card while (and shortly after) it is dragged
-  /// in a direction other than back toward the source.
-  final ValueNotifier<Offset> _dragOffset = ValueNotifier<Offset>(Offset.zero);
+  /// Rubber-band pull on the card while (and shortly after) it is dragged in
+  /// a direction other than back toward the source, or past the source.
+  final ValueNotifier<FlowDragPull> _dragPull =
+      ValueNotifier<FlowDragPull>(_noPull);
 
-  /// Springs [_dragOffset] from [_offsetFrom] (value 1) back to zero (0).
-  AnimationController? _offsetSpring;
-  Offset _offsetFrom = Offset.zero;
+  /// Springs [_dragPull] from [_pullFrom] (value 1) back to none (0).
+  AnimationController? _pullSpring;
+  FlowDragPull _pullFrom = _noPull;
 
   bool _canDrag() =>
-      !_handedOff.value && (animation?.status.isForwardOrCompleted ?? false);
+      !isMenu &&
+      !_handedOff.value &&
+      (animation?.status.isForwardOrCompleted ?? false);
 
   void _dragStart() {
     _morph!.stop();
-    _offsetSpring!.stop();
+    _pullSpring!.stop();
   }
 
-  void _dragUpdate(double value, Offset offset) {
+  void _dragUpdate(double value, FlowDragPull pull) {
     _morph!.value = value;
-    _dragOffset.value = offset;
+    _dragPull.value = pull;
   }
 
   /// Released: past halfway back to the source (value ≤ 0.5) the popup
   /// closes, otherwise it springs back to the centre. Either way the morph
-  /// spring starts with the finger's velocity.
+  /// spring starts with the finger's velocity, within [_releaseVelocity].
   void _dragEnd(double value, double velocity) {
-    _releaseOffset();
+    _releasePull();
     if (value <= 0.5 && isCurrent) {
-      _morph!.animateBackWith(_spring(value, 0, velocity));
+      _morph!.animateBackWith(
+        _spring(value, 0, _releaseVelocity(value, 0, velocity)),
+      );
       navigator!.pop();
     } else {
-      _morph!.animateWith(_spring(value, 1, velocity));
+      _morph!.animateWith(
+        _spring(value, 1, _releaseVelocity(value, 1, velocity)),
+      );
     }
   }
 
-  void _releaseOffset() {
-    _offsetFrom = _dragOffset.value;
-    if (_offsetFrom == Offset.zero) return;
+  /// Limits a flick's velocity so it cannot throw the card far past [to] (and
+  /// blow it up beyond its real size) nor far off in the other direction.
+  ///
+  /// Toward [to] the limit shrinks with the distance left, down to none when
+  /// the card is already there; away from it, it allows only a small dip.
+  double _releaseVelocity(double from, double to, double velocity) {
+    final double left = to - from;
+    final double toward = _omega * left.abs();
+    final double away = _omega * 0.2;
+    return left >= 0 && to > 0
+        ? velocity.clamp(-away, toward)
+        : velocity.clamp(-toward, away);
+  }
+
+  void _releasePull() {
+    _pullFrom = _dragPull.value;
+    if (_pullFrom == _noPull) return;
     final double omega = _omega;
-    _offsetSpring!.value = 1;
-    _offsetSpring!.animateWith(
+    _pullSpring!.value = 1;
+    _pullSpring!.animateWith(
       SpringSimulation(
         SpringDescription.withDampingRatio(
           mass: 1,
@@ -130,11 +172,17 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
   /// Key of the render box the popup flies out of and back into.
   final GlobalKey sourceKey;
 
-  /// Size of the source box when the popup was opened.
-  final Size sourceSize;
+  /// The source's child, shown inside the card while it is still small, and
+  /// the size of the source box.
+  final ValueNotifier<({Widget child, Size size})> _source;
 
-  /// The source's child, shown inside the card while it is still small.
-  final Widget sourceChild;
+  /// Call when the source changed while the popup is up (e.g. it shows the
+  /// value just picked), so the card flies back looking like the source does
+  /// now. Must not be called during build.
+  void updateSource(Widget child, Size size) {
+    _source.value = (child: child, size: size);
+  }
+
   final BoxDecoration boxDecoration;
   final BoxDecoration popupDecoration;
   final EdgeInsetsGeometry boxPadding;
@@ -201,19 +249,21 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
       vsync: navigator!,
     );
     animation!.addStatusListener(_handleRouteStatus);
-    _offsetSpring = AnimationController.unbounded(vsync: navigator!)
+    _pullSpring = AnimationController.unbounded(vsync: navigator!)
       ..addListener(() {
-        _dragOffset.value = _offsetFrom * _offsetSpring!.value;
+        final double v = _pullSpring!.value;
+        _dragPull.value =
+            (offset: _pullFrom.offset * v, shrink: _pullFrom.shrink * v);
       })
       ..addStatusListener((AnimationStatus status) {
         // Land exactly on the centre once the spring settles.
-        if (!_offsetSpring!.isAnimating && _offsetSpring!.value.abs() < 0.01) {
-          _dragOffset.value = Offset.zero;
+        if (!_pullSpring!.isAnimating && _pullSpring!.value.abs() < 0.01) {
+          _dragPull.value = _noPull;
         }
       });
-    if (initialOffset != Offset.zero) {
-      _dragOffset.value = initialOffset;
-      _releaseOffset();
+    if (initialPull != _noPull) {
+      _dragPull.value = initialPull;
+      _releasePull();
     }
   }
 
@@ -250,39 +300,52 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
     Animation<double> animation,
     Animation<double> secondaryAnimation,
   ) {
+    // Built once, so a source update below never rebuilds the content.
+    final Widget content = RepaintBoundary(
+      child: Material(
+        type: MaterialType.transparency,
+        child: FlowMenuScope(
+          anchor: _menuAnchor,
+          child: Builder(builder: popupBuilder),
+        ),
+      ),
+    );
+    final MediaQueryData media = MediaQuery.of(context);
     return capturedThemes.wrap(
-      _FlowMorph(
-        animation: _morph!,
-        hidden: _handedOff,
-        dragOffset: _dragOffset,
-        canDrag: _canDrag,
-        onDragStart: _dragStart,
-        onDragUpdate: _dragUpdate,
-        onDragEnd: _dragEnd,
-        sourceKey: sourceKey,
-        sourceSize: sourceSize,
-        boxDecoration: boxDecoration,
-        popupDecoration: popupDecoration,
-        barrierColor: _barrierColor,
-        stretch: stretch,
-        devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
-        keyboardInset: MediaQuery.viewInsetsOf(context).bottom,
-        textDirection: Directionality.maybeOf(context) ?? TextDirection.ltr,
-        children: [
-          RepaintBoundary(
-            child: ExcludeSemantics(
-              child: IgnorePointer(
-                child: Padding(padding: boxPadding, child: sourceChild),
+      ValueListenableBuilder<({Widget child, Size size})>(
+        valueListenable: _source,
+        builder: (context, source, _) => _FlowMorph(
+          animation: _morph!,
+          hidden: _handedOff,
+          dragPull: _dragPull,
+          canDrag: _canDrag,
+          onDragStart: _dragStart,
+          onDragUpdate: _dragUpdate,
+          onDragEnd: _dragEnd,
+          sourceKey: sourceKey,
+          sourceSize: source.size,
+          boxDecoration: boxDecoration,
+          popupDecoration: popupDecoration,
+          barrierColor: _barrierColor,
+          stretch: stretch,
+          devicePixelRatio: media.devicePixelRatio,
+          keyboardInset: media.viewInsets.bottom,
+          isMenu: isMenu,
+          menuAnchor: _menuAnchor,
+          menuWidth: menuWidth,
+          safePadding: media.padding,
+          textDirection: Directionality.maybeOf(context) ?? TextDirection.ltr,
+          children: [
+            RepaintBoundary(
+              child: ExcludeSemantics(
+                child: IgnorePointer(
+                  child: Padding(padding: boxPadding, child: source.child),
+                ),
               ),
             ),
-          ),
-          RepaintBoundary(
-            child: Material(
-              type: MaterialType.transparency,
-              child: Builder(builder: popupBuilder),
-            ),
-          ),
-        ],
+            content,
+          ],
+        ),
       ),
     );
   }
@@ -291,9 +354,11 @@ class FlowPopupRoute<T> extends PopupRoute<T> {
   void dispose() {
     animation?.removeStatusListener(_handleRouteStatus);
     _morph?.dispose();
-    _offsetSpring?.dispose();
-    _dragOffset.dispose();
+    _pullSpring?.dispose();
+    _dragPull.dispose();
+    _source.dispose();
     _handedOff.dispose();
+    _menuAnchor.dispose();
     super.dispose();
   }
 }
@@ -302,7 +367,7 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
   const _FlowMorph({
     required this.animation,
     required this.hidden,
-    required this.dragOffset,
+    required this.dragPull,
     required this.canDrag,
     required this.onDragStart,
     required this.onDragUpdate,
@@ -315,6 +380,10 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
     required this.stretch,
     required this.devicePixelRatio,
     required this.keyboardInset,
+    required this.isMenu,
+    required this.menuAnchor,
+    required this.menuWidth,
+    required this.safePadding,
     required this.textDirection,
     required super.children,
   });
@@ -323,10 +392,10 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
 
   /// True once this popup has handed its motion over to a reopened one.
   final ValueListenable<bool> hidden;
-  final ValueListenable<Offset> dragOffset;
+  final ValueListenable<FlowDragPull> dragPull;
   final bool Function() canDrag;
   final VoidCallback onDragStart;
-  final void Function(double value, Offset offset) onDragUpdate;
+  final void Function(double value, FlowDragPull pull) onDragUpdate;
   final void Function(double value, double velocity) onDragEnd;
   final GlobalKey sourceKey;
   final Size sourceSize;
@@ -336,6 +405,10 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
   final double stretch;
   final double devicePixelRatio;
   final double keyboardInset;
+  final bool isMenu;
+  final FlowMenuAnchor menuAnchor;
+  final double? menuWidth;
+  final EdgeInsets safePadding;
   final TextDirection textDirection;
 
   @override
@@ -343,7 +416,7 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
     return _RenderFlowMorph(
       animation: animation,
       hidden: hidden,
-      dragOffset: dragOffset,
+      dragPull: dragPull,
       canDrag: canDrag,
       onDragStart: onDragStart,
       onDragUpdate: onDragUpdate,
@@ -356,6 +429,10 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
       stretch: stretch,
       devicePixelRatio: devicePixelRatio,
       keyboardInset: keyboardInset,
+      isMenu: isMenu,
+      menuAnchor: menuAnchor,
+      menuWidth: menuWidth,
+      safePadding: safePadding,
       textDirection: textDirection,
     );
   }
@@ -365,18 +442,20 @@ class _FlowMorph extends MultiChildRenderObjectWidget {
     renderObject
       ..animation = animation
       ..hidden = hidden
-      ..dragOffset = dragOffset
+      ..dragPull = dragPull
       ..canDrag = canDrag
       ..onDragStart = onDragStart
       ..onDragUpdate = onDragUpdate
       ..onDragEnd = onDragEnd
       ..sourceKey = sourceKey
+      ..sourceSize = sourceSize
       ..boxDecoration = boxDecoration
       ..popupDecoration = popupDecoration
       ..barrierColor = barrierColor
       ..stretch = stretch
       ..devicePixelRatio = devicePixelRatio
       ..keyboardInset = keyboardInset
+      ..safePadding = safePadding
       ..textDirection = textDirection;
   }
 }
@@ -397,7 +476,7 @@ class _RenderFlowMorph extends RenderBox
   _RenderFlowMorph({
     required AnimationController animation,
     required ValueListenable<bool> hidden,
-    required ValueListenable<Offset> dragOffset,
+    required ValueListenable<FlowDragPull> dragPull,
     required this.canDrag,
     required this.onDragStart,
     required this.onDragUpdate,
@@ -410,11 +489,16 @@ class _RenderFlowMorph extends RenderBox
     required double stretch,
     required double devicePixelRatio,
     required double keyboardInset,
+    required this.isMenu,
+    required this.menuAnchor,
+    required this.menuWidth,
+    required EdgeInsets safePadding,
     required TextDirection textDirection,
   })  : _animation = animation,
         _hidden = hidden,
-        _dragOffset = dragOffset,
+        _dragPull = dragPull,
         _sourceKey = sourceKey,
+        _givenSourceSize = sourceSize,
         _sourceSize = sourceSize,
         _boxDecoration = boxDecoration,
         _popupDecoration = popupDecoration,
@@ -422,6 +506,7 @@ class _RenderFlowMorph extends RenderBox
         _stretch = stretch,
         _devicePixelRatio = devicePixelRatio,
         _keyboardInset = keyboardInset,
+        _safePadding = safePadding,
         _textDirection = textDirection;
 
   // Same layout rules as the previous implementation.
@@ -433,14 +518,14 @@ class _RenderFlowMorph extends RenderBox
 
   bool Function() canDrag;
   VoidCallback onDragStart;
-  void Function(double value, Offset offset) onDragUpdate;
+  void Function(double value, FlowDragPull pull) onDragUpdate;
   void Function(double value, double velocity) onDragEnd;
 
-  ValueListenable<Offset> _dragOffset;
-  set dragOffset(ValueListenable<Offset> value) {
-    if (value == _dragOffset) return;
+  ValueListenable<FlowDragPull> _dragPull;
+  set dragPull(ValueListenable<FlowDragPull> value) {
+    if (value == _dragPull) return;
     if (attached) _unlisten();
-    _dragOffset = value;
+    _dragPull = value;
     if (attached) _listen();
     markNeedsPaint();
   }
@@ -512,11 +597,32 @@ class _RenderFlowMorph extends RenderBox
     markNeedsLayout();
   }
 
+  final bool isMenu;
+  final FlowMenuAnchor menuAnchor;
+  final double? menuWidth;
+
+  EdgeInsets _safePadding;
+  set safePadding(EdgeInsets value) {
+    if (value == _safePadding) return;
+    _safePadding = value;
+    markNeedsLayout();
+  }
+
   TextDirection _textDirection;
   set textDirection(TextDirection value) {
     if (value == _textDirection) return;
     _textDirection = value;
     markNeedsPaint();
+  }
+
+  /// Last size handed in by the widget. Compared separately from
+  /// [_sourceSize], so an unrelated rebuild never undoes a live refresh.
+  Size _givenSourceSize;
+  set sourceSize(Size value) {
+    if (value == _givenSourceSize) return;
+    _givenSourceSize = value;
+    _sourceSize = value;
+    markNeedsLayout();
   }
 
   /// Size the source copy is laid out at; refreshed when the animation
@@ -549,6 +655,8 @@ class _RenderFlowMorph extends RenderBox
   final LayerHandle<ClipRRectLayer> _clipRRectLayer =
       LayerHandle<ClipRRectLayer>();
   final LayerHandle<ClipPathLayer> _clipPathLayer = LayerHandle<ClipPathLayer>();
+  final LayerHandle<TransformLayer> _shrinkLayer =
+      LayerHandle<TransformLayer>();
   final LayerHandle<OpacityLayer> _sourceOpacityLayer =
       LayerHandle<OpacityLayer>();
   final LayerHandle<OpacityLayer> _contentOpacityLayer =
@@ -558,14 +666,16 @@ class _RenderFlowMorph extends RenderBox
     _animation.addListener(markNeedsPaint);
     _animation.addStatusListener(_handleStatus);
     _hidden.addListener(markNeedsPaint);
-    _dragOffset.addListener(markNeedsPaint);
+    _dragPull.addListener(markNeedsPaint);
+    menuAnchor.addListener(markNeedsPaint);
   }
 
   void _unlisten() {
     _animation.removeListener(markNeedsPaint);
     _animation.removeStatusListener(_handleStatus);
     _hidden.removeListener(markNeedsPaint);
-    _dragOffset.removeListener(markNeedsPaint);
+    _dragPull.removeListener(markNeedsPaint);
+    menuAnchor.removeListener(markNeedsPaint);
   }
 
   void _handleStatus(AnimationStatus status) {
@@ -612,6 +722,7 @@ class _RenderFlowMorph extends RenderBox
     _decorationPainter?.dispose();
     _decorationPainter = null;
     _releaseWarpImage();
+    _shrinkLayer.layer = null;
     _clipRRectLayer.layer = null;
     _clipPathLayer.layer = null;
     _sourceOpacityLayer.layer = null;
@@ -631,6 +742,11 @@ class _RenderFlowMorph extends RenderBox
     final RenderBox content = lastChild!;
 
     source.layout(BoxConstraints.tight(_sourceSize));
+
+    if (isMenu) {
+      _layoutMenu(content);
+      return;
+    }
 
     final double width = size.width * _widthFactor;
     final double maxHeight = math.max(
@@ -664,6 +780,121 @@ class _RenderFlowMorph extends RenderBox
       }
     }
     _targetRect = Rect.fromLTWH((size.width - width) / 2, top, width, height);
+  }
+
+  /// Widest a menu gets on its own (a wider source or [menuWidth] wins).
+  static const double _menuMaxWidth = 320;
+  static const double _menuMinWidth = 160;
+
+  /// Vertical span a menu may occupy.
+  double get _menuTopLimit => _safePadding.top + _screenMargin;
+  double get _menuBottomLimit =>
+      size.height -
+      math.max(_keyboardInset, _safePadding.bottom) -
+      _screenMargin;
+
+  double _menuSourceWidth = 0;
+
+  /// Only sizes the menu. Where it goes depends on where the source is, which
+  /// is read live in [paint]; see [_placeMenu].
+  void _layoutMenu(RenderBox content) {
+    final double room = math.max(0.0, size.width - 2 * _screenMargin);
+    final bool isDropdown = menuAnchor.openRow != null;
+    // A closing dropdown keeps its width when the picked value resizes the
+    // source.
+    if (!isDropdown || _animation.status != AnimationStatus.reverse) {
+      _menuSourceWidth = _sourceSize.width;
+    }
+    final double minWidth = math.min(
+      room,
+      menuWidth ??
+          (isDropdown
+              ? _menuSourceWidth
+              : math.max(_menuMinWidth, _menuSourceWidth)),
+    );
+    final double maxWidth =
+        math.min(room, menuWidth ?? math.max(_menuMaxWidth, minWidth));
+    content.layout(
+      BoxConstraints(
+        minWidth: minWidth,
+        maxWidth: maxWidth,
+        maxHeight: math.max(
+          0.0,
+          math.min(
+            size.height * _heightFactor,
+            _menuBottomLimit - _menuTopLimit,
+          ),
+        ),
+      ),
+      parentUsesSize: true,
+    );
+  }
+
+  /// Corner (or side) of the card that stays put while a menu grows out of
+  /// the source; the children are pinned to it. Centre for dialogs.
+  Alignment _anchor = Alignment.center;
+
+  double? _clampRow(double? row) =>
+      row?.clamp(0.0, lastChild!.size.height).toDouble();
+
+  /// Puts a dropdown so that its current row lies on the source, then keeps
+  /// it on screen. Returns false for a plain menu.
+  bool _placeDropdown(Rect source) {
+    final double? row = _clampRow(menuAnchor.openRow);
+    if (row == null) return false;
+    // The source may change size with the picked value; the card must not
+    // jump because of it.
+    if (_animation.status == AnimationStatus.reverse && !_targetRect.isEmpty) {
+      return true;
+    }
+
+    final Size menu = lastChild!.size;
+    final double y = source.center.dy;
+    final double maxTop = math.max(_menuTopLimit, _menuBottomLimit - menu.height);
+    menuAnchor.idealRowCenter =
+        (menu.height / 2).clamp(y - maxTop, y - _menuTopLimit);
+
+    // The card is centred on the source, while the children keep to its start
+    // edge, where both the box and the rows have their label.
+    _anchor = Alignment(_textDirection == TextDirection.ltr ? -1 : 1, 0);
+    _targetRect = Offset(
+          (source.center.dx - menu.width / 2).clamp(
+            _screenMargin,
+            math.max(_screenMargin, size.width - menu.width - _screenMargin),
+          ),
+          (y - row).clamp(_menuTopLimit, maxTop),
+        ) &
+        menu;
+    return true;
+  }
+
+  /// Puts the menu over the source, sharing its top edge and growing down,
+  /// or its bottom edge growing up when there is no room below. Sideways it
+  /// shares the edge nearest to the screen's side, so it grows inward.
+  void _placeMenu(Rect source) {
+    final Size menu = lastChild!.size;
+    final double side = source.center.dx / size.width * 2 - 1;
+    final double ax = side.abs() < 0.2 ? 0 : side.sign;
+
+    final bool fitsBelow = source.top + menu.height <= _menuBottomLimit;
+    final bool fitsAbove = source.bottom - menu.height >= _menuTopLimit;
+    final bool down = fitsBelow ||
+        (!fitsAbove &&
+            _menuBottomLimit - source.top >= source.bottom - _menuTopLimit);
+    _anchor = Alignment(ax, down ? -1 : 1);
+
+    final Offset topLeft = _anchor.inscribe(menu, source).topLeft;
+    _targetRect = Offset(
+          topLeft.dx.clamp(
+            _screenMargin,
+            math.max(_screenMargin, size.width - menu.width - _screenMargin),
+          ),
+          topLeft.dy.clamp(
+            _menuTopLimit,
+            math.max(_menuTopLimit, _menuBottomLimit - menu.height),
+          ),
+        ) &
+        menu;
   }
 
   /// Live rect of the source box in this render box's coordinate space.
@@ -730,19 +961,34 @@ class _RenderFlowMorph extends RenderBox
     // Rect follows the (possibly overshooting) spring; decoration and fades
     // use the clamped value.
     final Rect sourceRect = _sourceRect();
+    final bool isDropdown = isMenu && _placeDropdown(sourceRect);
+    if (isMenu && !isDropdown) _placeMenu(sourceRect);
     final Rect rect =
-        Rect.lerp(sourceRect, _targetRect, t)!.shift(_dragOffset.value);
+        Rect.lerp(sourceRect, _targetRect, t)!.shift(_dragPull.value.offset);
     final BoxDecoration decoration =
         BoxDecoration.lerp(_boxDecoration, _popupDecoration, tc)!;
 
-    // Both children stay at their own laid-out size, centred in the card; the
-    // only deformation is the warp below, applied to the rendered card as a
-    // whole (shape and content alike).
-    final Offset center = rect.center;
-    (source.parentData! as _MorphParentData).offset =
-        center - source.size.center(Offset.zero);
-    (content.parentData! as _MorphParentData).offset =
-        center - content.size.center(Offset.zero);
+    // Both children stay at their own laid-out size, centred in the card (or
+    // pinned to a menu's fixed corner); the only deformation is the warp
+    // below, applied to the rendered card as a whole (shape and content
+    // alike).
+    Offset sourceOffset = _anchor.inscribe(source.size, rect).topLeft;
+    Offset contentOffset = _anchor.inscribe(content.size, rect).topLeft;
+    if (isDropdown) {
+      // The row (once picked, the new one) stays on the source copy, so one
+      // reads as turning into the other.
+      final double row =
+          _clampRow(menuAnchor.pickedRow ?? menuAnchor.openRow)!;
+      final double top =
+          ui.lerpDouble(sourceRect.center.dy - row, _targetRect.top, t)!;
+      contentOffset = Offset(contentOffset.dx, top);
+      sourceOffset = Offset(
+        sourceOffset.dx,
+        top + row - source.size.height / 2,
+      );
+    }
+    (source.parentData! as _MorphParentData).offset = sourceOffset;
+    (content.parentData! as _MorphParentData).offset = contentOffset;
 
     final double dim = _barrierColor.a * tc;
     if (dim > 0) {
@@ -752,6 +998,48 @@ class _RenderFlowMorph extends RenderBox
       );
     }
 
+    final double shrink = _dragPull.value.shrink;
+    if (shrink == 0) {
+      _shrinkLayer.layer = null;
+      _shrinkTransform = null;
+      _paintMorph(context, offset, sourceRect, rect, decoration, t);
+      return;
+    }
+    final Offset center = rect.center;
+    final Matrix4 transform = _shrinkTransform =
+        Matrix4.translationValues(center.dx, center.dy, 0)
+          ..multiply(Matrix4.diagonal3Values(1 - shrink, 1 - shrink, 1))
+          ..multiply(Matrix4.translationValues(-center.dx, -center.dy, 0));
+    _shrinkLayer.layer = context.pushTransform(
+      true,
+      offset,
+      transform,
+      (PaintingContext context, Offset offset) =>
+          _paintMorph(context, offset, sourceRect, rect, decoration, t),
+      oldLayer: _shrinkLayer.layer,
+    );
+  }
+
+  /// Scale applied to the whole card, when dragged past the source.
+  Matrix4? _shrinkTransform;
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    final Matrix4? shrink = _shrinkTransform;
+    if (shrink != null) transform.multiply(shrink);
+    super.applyPaintTransform(child, transform);
+  }
+
+  /// Paints the card in [rect], warped while it is in flight.
+  void _paintMorph(
+    PaintingContext context,
+    Offset offset,
+    Rect sourceRect,
+    Rect rect,
+    BoxDecoration decoration,
+    double t,
+  ) {
+    final double tc = t.clamp(0.0, 1.0);
     final _Warp? warp = _computeWarp(sourceRect, rect, t);
     if (warp == null) {
       _releaseWarpImage();
@@ -1047,6 +1335,12 @@ class _RenderFlowMorph extends RenderBox
   /// direction except near-toward as stiff as "away".
   static const double _rubberBandFocus = 4;
 
+  /// Shrinking of the card dragged past the source. Limit: the most it can
+  /// lose, as a fraction of its size. Distance: finger pixels past the source
+  /// at which it has lost half of that (lower = shrinks sooner).
+  static const double _shrinkLimit = 0.5;
+  static const double _shrinkDistance = 120;
+
   /// Progress back toward the source (1 − value) when the drag started.
   double _dragStartProgress = 0;
 
@@ -1080,11 +1374,13 @@ class _RenderFlowMorph extends RenderBox
   /// Splits the finger movement into the part that drives the morph back
   /// toward the source (1:1 with the finger, since the card centre moves
   /// linearly with the morph value) and the rest, which becomes a rubber-band
-  /// offset that resists more the farther it goes.
-  ({double value, Offset offset}) _dragState() {
+  /// offset that resists more the farther it goes. Dragged on past the
+  /// source, the card also gets smaller than it.
+  ({double value, FlowDragPull pull}) _dragState() {
     final ({Offset direction, double distance}) toSource = _toSource();
     double progress = _dragStartProgress;
     Offset rest = _dragDelta;
+    double past = 0;
     if (toSource.distance >= 1) {
       final double along = _dragDelta.dx * toSource.direction.dx +
           _dragDelta.dy * toSource.direction.dy;
@@ -1098,10 +1394,19 @@ class _RenderFlowMorph extends RenderBox
               ((progress - _dragStartProgress) *
                   toSource.distance /
                   _towardSourceGain);
+      if (progress == 1) {
+        past = math.max(
+          0.0,
+          rest.dx * toSource.direction.dx + rest.dy * toSource.direction.dy,
+        );
+      }
     }
     return (
       value: 1 - progress,
-      offset: _rubberBand(rest, _towardness(toSource.direction)),
+      pull: (
+        offset: _rubberBand(rest, _towardness(toSource.direction)),
+        shrink: _shrinkLimit * past / (past + _shrinkDistance),
+      ),
     );
   }
 
@@ -1133,14 +1438,14 @@ class _RenderFlowMorph extends RenderBox
   void _handleDragUpdate(DragUpdateDetails details) {
     if (!_dragging) return;
     _dragDelta += details.delta;
-    final ({double value, Offset offset}) state = _dragState();
+    final ({double value, FlowDragPull pull}) state = _dragState();
     final bool past = state.value <= 0.5;
     if (past != _pastThreshold) {
       _pastThreshold = past;
       // Firmer tick when release would close, lighter one when backing off.
       past ? HapticFeedback.mediumImpact() : HapticFeedback.lightImpact();
     }
-    onDragUpdate(state.value, state.offset);
+    onDragUpdate(state.value, state.pull);
   }
 
   void _handleDragEnd(DragEndDetails details) {
