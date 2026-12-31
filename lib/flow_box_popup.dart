@@ -153,8 +153,10 @@ class FlowBoxPopup<T> extends StatefulWidget {
 
   /// A box that opens into a list of values to pick one from.
   ///
-  /// The dropdown remembers the picked item, and starts on the first one
-  /// (without calling [onSelect]). The list opens with that item lying on the
+  /// The dropdown starts on the item whose value equals [initialValue], or on
+  /// the first one when it is null or not in [items], without calling
+  /// [onSelect]. It then remembers the picked item, until it is given a
+  /// different [initialValue]. The list opens with that item lying on the
   /// box, inside a highlighted frame, and the other items above and below it.
   /// It shifts when it would leave the screen, and scrolls when it is too
   /// long. Tapping an item closes the list and calls [onSelect] with its value.
@@ -170,6 +172,7 @@ class FlowBoxPopup<T> extends StatefulWidget {
   ///
   /// ```dart
   /// FlowBoxPopup<User>.dropdown(
+  ///   initialValue: currentUser,
   ///   onSelect: (user) => print(user.id),
   ///   items: [
   ///     for (final user in users)
@@ -181,6 +184,7 @@ class FlowBoxPopup<T> extends StatefulWidget {
     Key? key,
     required List<FlowDropDownItem<T>> items,
     required ValueChanged<T> onSelect,
+    T? initialValue,
     Widget? child,
     double? menuWidth,
     BoxDecoration? boxDecoration,
@@ -204,6 +208,7 @@ class FlowBoxPopup<T> extends StatefulWidget {
       dropDown: _DropDown<T>(
         items: items,
         onSelect: onSelect,
+        initialValue: initialValue,
         showsLabel: child == null,
       ),
       // Both are built by the state, which knows the picked item.
@@ -221,11 +226,15 @@ class _DropDown<T> {
   const _DropDown({
     required this.items,
     required this.onSelect,
+    required this.initialValue,
     required this.showsLabel,
   });
 
   final List<FlowDropDownItem<T>> items;
   final ValueChanged<T> onSelect;
+
+  /// Value to start on; null for the first item.
+  final T? initialValue;
 
   /// Whether the box shows the picked label instead of a custom child.
   final bool showsLabel;
@@ -252,14 +261,16 @@ class _FlowBoxPopupState<T> extends State<FlowBoxPopup<T>> {
   /// Item picked in a dropdown, wrapped so that null can be a value too.
   ({T value})? _picked;
 
-  /// Item the dropdown is on: the picked one, or the first when nothing has
-  /// been picked or the picked one is gone. -1 when there are no items.
+  /// Item the dropdown is on: the picked one, else the initial one, else the
+  /// first (also when the wanted one is gone). -1 when there are no items.
   int get _currentIndex {
     final items = widget._dropDown!.items;
     if (items.isEmpty) return -1;
     final picked = _picked;
-    if (picked == null) return 0;
-    return math.max(0, items.indexWhere((item) => item.value == picked.value));
+    final initial = widget._dropDown!.initialValue;
+    if (picked == null && initial == null) return 0;
+    final T? value = picked == null ? initial : picked.value;
+    return math.max(0, items.indexWhere((item) => item.value == value));
   }
 
   /// Content of the box.
@@ -318,7 +329,12 @@ class _FlowBoxPopupState<T> extends State<FlowBoxPopup<T>> {
       _resolveDecorations(context);
     }
 
-    if (oldWidget.child != widget.child) _refreshSource();
+    // A new initial value comes from outside and replaces the picked one.
+    final bool initialChanged =
+        oldWidget._dropDown?.initialValue != widget._dropDown?.initialValue;
+    if (initialChanged) _picked = null;
+
+    if (initialChanged || oldWidget.child != widget.child) _refreshSource();
   }
 
   @override

@@ -75,3 +75,8 @@
 
 ### Fixed
 - Flicking the open popup and releasing no longer throws it past its size before it springs back.
+
+## 3.1.0
+
+### Added
+- `initialValue` parameter of `FlowBoxPopup.dropdown()`: value to start on, for example a saved setting. Defaults to the first item. Passing a different one later moves the dropdown to it, without calling `onSelect`.

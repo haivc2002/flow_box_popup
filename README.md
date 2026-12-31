@@ -83,10 +83,11 @@ FlowBoxPopup.menu(
 
 ### `FlowBoxPopup.dropdown()`
 
-Picks one value from a list. The dropdown starts on the first item and remembers the picked one: the list opens with it lying on the box, in a highlighted frame, and the other items above and below it. It shifts to stay on screen and scrolls when it is too long. Only the visible items are built, so long lists open quickly; labels are kept on one line. Values can be of any type, such as a model.
+Picks one value from a list. The dropdown starts on `initialValue`, or on the first item without one, and remembers the picked one: the list opens with it lying on the box, in a highlighted frame, and the other items above and below it. It shifts to stay on screen and scrolls when it is too long. Only the visible items are built, so long lists open quickly; labels are kept on one line. Values can be of any type, such as a model.
 
 ```dart
 FlowBoxPopup<User>.dropdown(
+  initialValue: currentUser,
   onSelect: (user) => print(user.id),
   items: [
     for (final user in users)
@@ -99,6 +100,7 @@ FlowBoxPopup<User>.dropdown(
 |------|------|-------------|
 | `items` | `List<FlowDropDownItem<T>>` | **Required.** Values: `value`, `label`, and optional `enabled`. The dropdown does not open while the list is empty. |
 | `onSelect` | `ValueChanged<T>` | **Required.** Called with the picked value. |
+| `initialValue` | `T?` | Value to start on, compared with `==`. By default, or when it is not in `items`, the first item. Passing a different one later moves the dropdown to it. `onSelect` is not called. |
 | `child` | `Widget?` | Content of the box. By default, the current label and an arrow. |
 | `menuWidth` | `double?` | Fixed list width. By default the list fits its longest label (up to `320`), or the box if wider. |
 
